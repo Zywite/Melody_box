@@ -3,7 +3,7 @@
 import os
 import uuid
 
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, defer
 
 from app.core.constants import DEFAULT_SONGS_PAGE_SIZE, SEARCH_DEFAULT_LIMIT
 from app.models import Song
@@ -47,17 +47,26 @@ class SongService:
         return db_song, False
 
     @staticmethod
-    def get_song(db: Session, song_id: str) -> Song | None:
+    def get_song(db: Session, song_id: str, include_fft: bool = False) -> Song | None:
         """Look up a song by primary key.
+
+        By default ``fft_data`` is deferred so metadata/streaming lookups do
+        not load the multi-hundred-KB spectrogram payload from the database.
 
         Returns:
             The matching Song row, or None if no song has that id.
         """
-        return db.query(Song).filter(Song.id == song_id).first()
+        query = db.query(Song)
+        if not include_fft:
+            query = query.options(defer(Song.fft_data))
+        return query.filter(Song.id == song_id).first()
 
     @staticmethod
     def get_all_songs(db: Session, skip: int = 0, limit: int = DEFAULT_SONGS_PAGE_SIZE) -> list[Song]:
         """Return a slice of songs ordered by their insertion order.
+
+        Defers ``Song.fft_data`` so listing the library stays fast regardless
+        of how many tracks have precomputed spectrograms.
 
         Args:
             skip: Number of rows to skip (offset).
@@ -66,7 +75,7 @@ class SongService:
         Returns:
             A list of Song rows; empty if there are no songs.
         """
-        return db.query(Song).offset(skip).limit(limit).all()
+        return db.query(Song).options(defer(Song.fft_data)).offset(skip).limit(limit).all()
 
     @staticmethod
     def search_songs(
@@ -88,6 +97,7 @@ class SongService:
         """
         return (
             db.query(Song)
+            .options(defer(Song.fft_data))
             .filter(
                 (Song.title.ilike(f"%{query}%")) | (Song.artist.ilike(f"%{query}%")) | (Song.album.ilike(f"%{query}%"))
             )

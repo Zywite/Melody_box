@@ -14,6 +14,20 @@ def test_spa_fallback_returns_json_for_excluded_path(client):
     assert response.status_code == 404
 
 
-def test_spa_fallback_returns_json_for_unknown_route(client):
-    response = client.get("/api/nonexistent")
+def test_spa_fallback_serves_index_when_built(client, tmp_path, monkeypatch):
+    dist_dir = tmp_path / "dist"
+    dist_dir.mkdir()
+    (dist_dir / "index.html").write_text("<html><body>SPA</body></html>", encoding="utf-8")
+    monkeypatch.setattr("app.main.FRONTEND_DIR", dist_dir)
+
+    response = client.get("/library")
     assert response.status_code == 200
+    assert "SPA" in response.text
+
+
+def test_spa_fallback_returns_404_when_frontend_not_built(client, tmp_path, monkeypatch):
+    monkeypatch.setattr("app.main.FRONTEND_DIR", tmp_path / "missing-dist")
+
+    response = client.get("/api/nonexistent")
+    assert response.status_code == 404
+    assert response.json() == {"error": "Not found"}

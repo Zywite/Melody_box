@@ -85,7 +85,7 @@ class SongResponse(BaseModel):
             media_type=obj.media_type,
             file=file_url,
             file_path=filename,
-            has_fft=bool(obj.fft_data),
+            has_fft=bool(getattr(obj, "has_fft", False)),
             created_at=obj.created_at,
         )
 

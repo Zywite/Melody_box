@@ -8,6 +8,7 @@ import jwt
 from sqlalchemy.orm import Session
 
 from app.core.constants import ACCESS_TOKEN_EXPIRE_MINUTES
+
 from .config import settings
 
 

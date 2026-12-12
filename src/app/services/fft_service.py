@@ -1,11 +1,10 @@
 import json
 import logging
-import warnings
+import subprocess
 from pathlib import Path
+from typing import TypedDict
 
-import librosa
 import numpy as np
-from typing_extensions import TypedDict
 
 from app.core.constants import (
     BASS_FREQUENCY_CUTOFF_HZ,
@@ -29,6 +28,57 @@ from app.core.constants import (
 
 logger = logging.getLogger(__name__)
 
+_FFMPEG_DECODE_TIMEOUT_SECONDS = 60
+_STFT_CHUNK_FRAMES = 2048
+_TOP_DB = 80.0
+
+
+def _decode_audio_pcm(file_path: str, sample_rate: int, max_duration: int) -> np.ndarray | None:
+    """Decode any audio/video file to mono float32 PCM via ffmpeg."""
+    cmd = [
+        "ffmpeg",
+        "-v",
+        "error",
+        "-t",
+        str(max_duration),
+        "-i",
+        file_path,
+        "-ac",
+        "1",
+        "-ar",
+        str(sample_rate),
+        "-f",
+        "f32le",
+        "pipe:1",
+    ]
+    proc = subprocess.run(cmd, capture_output=True, timeout=_FFMPEG_DECODE_TIMEOUT_SECONDS, check=False)
+    if proc.returncode != 0 or not proc.stdout:
+        stderr_msg = proc.stderr.decode("utf-8", errors="replace").strip()
+        logger.error("ffmpeg decode failed for %s: %s", file_path, stderr_msg)
+        return None
+    return np.frombuffer(proc.stdout, dtype=np.float32)
+
+
+def _compute_stft_db(y: np.ndarray, fft_size: int, hop_size: int) -> np.ndarray:
+    """Compute magnitude STFT in dB (relative to peak, clamped to -80 dB) using pure NumPy."""
+    if len(y) < fft_size:
+        y = np.pad(y, (0, fft_size - len(y)))
+
+    window = np.hanning(fft_size).astype(np.float32)
+    frames = np.lib.stride_tricks.sliding_window_view(y, window_shape=fft_size)[::hop_size]
+    num_frames = frames.shape[0]
+    num_bins = fft_size // 2 + 1
+
+    magnitudes = np.empty((num_bins, num_frames), dtype=np.float32)
+    for start in range(0, num_frames, _STFT_CHUNK_FRAMES):
+        end = min(start + _STFT_CHUNK_FRAMES, num_frames)
+        chunk = frames[start:end] * window
+        magnitudes[:, start:end] = np.abs(np.fft.rfft(chunk, axis=1)).T
+
+    ref_val = max(float(np.max(magnitudes)), FFT_NORMALIZATION_EPSILON)
+    d_db = 20.0 * np.log10(np.maximum(magnitudes, FFT_NORMALIZATION_EPSILON) / ref_val)
+    return np.maximum(d_db, float(np.max(d_db)) - _TOP_DB)
+
 
 class FFTResult(TypedDict):
     duration: float
@@ -51,7 +101,7 @@ class FFTService:
         file_path: str, fft_size: int = DEFAULT_FFT_SIZE, hop_size: int = DEFAULT_FFT_HOP_SIZE
     ) -> FFTResult | None:
         """
-        Compute FFT analysis from an audio file.
+        Compute FFT analysis from an audio file using ffmpeg + numpy.
         Returns a dictionary with FFT data that can be stored as JSON.
         """
         try:
@@ -68,23 +118,19 @@ class FFTService:
             else:
                 file_path = str(Path(file_path).resolve())
 
-            # Load audio file. Downsample and clip duration to keep memory
-            # bounded for very long tracks (raw float32 at 44.1kHz mono is
-            # ~176KB/s; a 10-minute track would be ~100MB).
-            with warnings.catch_warnings():
-                warnings.filterwarnings("ignore", message="PySoundFile failed")
-                y, sr = librosa.load(
-                    file_path,
-                    sr=FFT_TARGET_SAMPLE_RATE,
-                    mono=True,
-                    duration=MAX_FFT_INPUT_DURATION_SECONDS,
-                )
+            if not Path(file_path).is_file():
+                logger.error("Audio file not found for FFT: %s", file_path)
+                return None
 
-            duration = len(y) / sr
+            sr = FFT_TARGET_SAMPLE_RATE
+            y = _decode_audio_pcm(file_path, sr, MAX_FFT_INPUT_DURATION_SECONDS)
+            if y is None or y.size == 0:
+                return None
 
-            # Compute full FFT for the entire file (average spectrum)
-            D = np.abs(librosa.stft(y, n_fft=fft_size, hop_length=hop_size))
-            d_db = librosa.amplitude_to_db(D, ref=np.max)
+            duration = float(len(y) / sr)
+
+            # Compute STFT in dB using pure NumPy (avoids librosa/numba/scipy overhead)
+            d_db = _compute_stft_db(y, fft_size=fft_size, hop_size=hop_size)
 
             # Average spectrogram to get single spectrum
             avg_spectrum = np.mean(d_db, axis=1)
@@ -145,7 +191,7 @@ class FFTService:
 
             return result
 
-        except (OSError, ValueError) as e:
+        except (OSError, ValueError, subprocess.TimeoutExpired) as e:
             logger.error("Error computing FFT: %s", e)
             return None
         except Exception as e:
@@ -174,11 +220,10 @@ class FFTService:
     @staticmethod
     async def process_and_store_fft(db, song, task=None):
         """
-        Compute FFT, store result on song and task, commit, and cache.
+        Compute FFT, store result on song, commit lightweight task summary, and cache.
         Shared by worker.py and songs.py route fallback.
 
-        The CPU-bound librosa computation runs in a thread to avoid
-        blocking the async event loop.
+        The CPU-bound computation runs in a thread to avoid blocking the async event loop.
         """
         import asyncio
 
@@ -188,7 +233,7 @@ class FFTService:
             song.fft_data = fft_json
             if task:
                 task.status = TASK_STATUS_DONE
-                task.result = result
+                task.result = {"song_id": song.id, "fft_ready": True}
                 task.progress = TASK_PROGRESS_COMPLETE
             db.commit()
             from app.core.redis_helper import cache_set_fft

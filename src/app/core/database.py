@@ -4,6 +4,7 @@ from sqlalchemy import Engine, create_engine, text
 from sqlalchemy.orm import declarative_base, sessionmaker
 
 from app.core.constants import DB_MAX_OVERFLOW, DB_POOL_SIZE
+
 from .config import BASE_DIR, settings
 
 DB_CONNECT_TIMEOUT_SECONDS = 3

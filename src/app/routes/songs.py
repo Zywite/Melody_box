@@ -3,10 +3,11 @@ import json
 import logging
 import os
 import shutil
+import uuid
 from pathlib import Path
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, UploadFile, status
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.responses import FileResponse, JSONResponse
 from sqlalchemy.orm import Session
 
@@ -48,7 +49,7 @@ from app.core.database import get_db
 from app.core.rate_limit import limiter
 from app.core.redis_helper import cache_get_fft, cache_set_fft, enqueue_job
 from app.models import User
-from app.routes.dependencies import get_current_user
+from app.routes.dependencies import get_current_user, require_admin
 from app.schemas import SongResponse
 from app.services.fft_service import FFTService
 from app.services.song_service import SongService
@@ -73,36 +74,32 @@ MIME_TYPES = {
 logger = logging.getLogger(__name__)
 
 
-def _extract_duration(file_path: str, is_video: bool) -> float:
-    """Return the media duration in seconds, or 0.0 on extraction failure.
+def _extract_duration(file_path: str, is_video: bool = False) -> float:
+    """Return the media duration in seconds using ffprobe, or 0.0 on failure.
 
-    Audio files are decoded with librosa; video files use ffprobe.
+    Uses ffprobe for both audio and video files to avoid decoding the entire
+    waveform (and eliminates the librosa/numba dependency).
     """
     import subprocess
 
     try:
-        if not is_video:
-            import librosa
-
-            return librosa.get_duration(filename=file_path) or 0.0
-        else:
-            result = subprocess.run(
-                [
-                    "ffprobe",
-                    "-v",
-                    "error",
-                    "-show_entries",
-                    "format=duration",
-                    "-of",
-                    "default=noprint_wrappers=1:nokey=1",
-                    file_path,
-                ],
-                capture_output=True,
-                text=True,
-                timeout=FFPROBE_TIMEOUT_SECONDS,
-            )
-            if result.returncode == 0 and result.stdout.strip():
-                return float(result.stdout.strip())
+        result = subprocess.run(
+            [
+                "ffprobe",
+                "-v",
+                "error",
+                "-show_entries",
+                "format=duration",
+                "-of",
+                "default=noprint_wrappers=1:nokey=1",
+                file_path,
+            ],
+            capture_output=True,
+            text=True,
+            timeout=FFPROBE_TIMEOUT_SECONDS,
+        )
+        if result.returncode == 0 and result.stdout.strip():
+            return float(result.stdout.strip())
     except (OSError, ValueError, subprocess.TimeoutExpired) as e:
         logger.warning("Duration extraction failed for %s: %s", file_path, e)
     return 0.0
@@ -154,12 +151,20 @@ async def _process_upload_file(
         )
 
     os.makedirs(settings.MUSIC_STORAGE_PATH, exist_ok=True)
-    file_path = os.path.join(settings.MUSIC_STORAGE_PATH, safe_filename)
+    # Store under a generated name. Using the client-supplied filename meant two
+    # uploads of "song.mp3" overwrote each other on disk and then tripped the
+    # unique constraint on Song.file_path.
+    stored_name = f"{uuid.uuid4().hex}{Path(safe_filename).suffix.lower()}"
+    file_path = os.path.join(settings.MUSIC_STORAGE_PATH, stored_name)
+    tmp_path = f"{file_path}.part"
 
     try:
-        await asyncio.to_thread(_write_upload_to_disk, file_path, file.file)
+        # Write to a sibling .part file and rename, so a crash mid-copy never
+        # leaves a truncated file under the final name.
+        await asyncio.to_thread(_write_upload_to_disk, tmp_path, file.file)
+        os.replace(tmp_path, file_path)
 
-        duration = _extract_duration(file_path, is_video)
+        duration = await asyncio.to_thread(_extract_duration, file_path, is_video)
 
         song, _ = SongService.create_song(db, title, artist, file_path, duration, album, media_type)
 
@@ -187,12 +192,14 @@ async def _process_upload_file(
             "fft_task_id": task_id,
         }
     except HTTPException:
-        if os.path.exists(file_path):
-            os.remove(file_path)
+        for leftover in (tmp_path, file_path):
+            if os.path.exists(leftover):
+                os.remove(leftover)
         raise
     except Exception as e:
-        if os.path.exists(file_path):
-            os.remove(file_path)
+        for leftover in (tmp_path, file_path):
+            if os.path.exists(leftover):
+                os.remove(leftover)
         raise HTTPException(
             status_code=500, detail=ERROR_UPLOAD_PROCESSING.format(filename=file.filename, error=str(e))
         ) from e
@@ -319,11 +326,17 @@ async def upload_multiple(
     }
 
 
-@router.delete("/{song_id}", responses={404: {"description": "Song not found"}})
+@router.delete(
+    "/{song_id}", responses={404: {"description": "Song not found"}, 403: {"description": "Admin role required"}}
+)
 def delete_song(
-    song_id: str, current_user: Annotated[User, Depends(get_current_user)], db: Annotated[Session, Depends(get_db)]
+    song_id: str, current_user: Annotated[User, Depends(require_admin)], db: Annotated[Session, Depends(get_db)]
 ):
-    """Delete a song row and its underlying file on disk."""
+    """Delete a song row and its underlying file on disk.
+
+    Admin-only: the catalog is shared, so a single regular user must not be
+    able to empty the library for everyone else.
+    """
     song = SongService.get_song(db, song_id)
     if not song:
         raise HTTPException(status_code=404, detail=ERROR_SONG_NOT_FOUND)
@@ -338,7 +351,7 @@ def delete_song(
 @limiter.limit(RATE_LIMIT_FFT_READ)
 async def get_song_fft(request: Request, song_id: str, db: Annotated[Session, Depends(get_db)]):
     """Get FFT analysis for a song. Enqueues computation if not available."""
-    song = SongService.get_song(db, song_id)
+    song = SongService.get_song(db, song_id, include_fft=True)
     if not song:
         raise HTTPException(status_code=404, detail=ERROR_SONG_NOT_FOUND)
 
@@ -375,7 +388,7 @@ async def get_song_fft(request: Request, song_id: str, db: Annotated[Session, De
                 fft_json = FFTService.to_json(fft_result)
                 song.fft_data = fft_json
                 task.status = TASK_STATUS_DONE
-                task.result = fft_result
+                task.result = {"song_id": song.id, "fft_ready": True}
                 task.progress = TASK_PROGRESS_COMPLETE
                 db.commit()
                 await cache_set_fft(song_id, fft_json)
@@ -409,7 +422,7 @@ async def analyze_all_songs_fft(
     failed = 0
 
     for song in songs:
-        if song.fft_data:
+        if song.has_fft:
             continue
         try:
             task = TaskService.create_task(db, TASK_TYPE_FFT, TASK_STATUS_PENDING, song_id=song.id)
