@@ -9,8 +9,8 @@
   --bg-secondary: #ffe4ec;
   --bg-tertiary: #ffdde6;
   --bg-elevated: #ffd0dd;
-  --bg-glass: rgba(255, 245, 247, 0.85);
-  --bg-glass-strong: rgba(255, 238, 242, 0.95);
+  --bg-glass: rgba(255, 245, 247, 0.90);
+  --bg-glass-strong: rgba(255, 238, 242, 0.96);
   
   /* Colores de texto */
   --text-primary: #4a4a4a;
@@ -74,8 +74,8 @@
   --bg-secondary: #181818;
   --bg-tertiary: #222222;
   --bg-elevated: #2a2a2a;
-  --bg-glass: rgba(30, 30, 30, 0.85);
-  --bg-glass-strong: rgba(20, 20, 20, 0.95);
+  --bg-glass: rgba(30, 30, 30, 0.90);
+  --bg-glass-strong: rgba(20, 20, 20, 0.96);
   
   /* Colores de texto */
   --text-primary: #fefefe;
@@ -155,27 +155,27 @@
 }
 
 @layer components {
-  /* Paneles de vidrio - Kawaii style */
+  /* Paneles de vidrio - Kawaii style (blur moderado para evitar lag en GPU) */
   .glass {
     background: var(--bg-glass);
-    backdrop-filter: blur(20px);
-    -webkit-backdrop-filter: blur(20px);
+    backdrop-filter: blur(8px);
+    -webkit-backdrop-filter: blur(8px);
     border: 2px solid var(--border);
     border-radius: var(--radius-lg);
   }
 
   .glass-strong {
     background: var(--bg-glass-strong);
-    backdrop-filter: blur(40px);
-    -webkit-backdrop-filter: blur(40px);
+    backdrop-filter: blur(10px);
+    -webkit-backdrop-filter: blur(10px);
     border: 2px solid var(--border);
     border-radius: var(--radius-xl);
   }
 
   .glass-panel-strong {
     background: var(--bg-glass-strong);
-    backdrop-filter: blur(40px);
-    -webkit-backdrop-filter: blur(40px);
+    backdrop-filter: blur(10px);
+    -webkit-backdrop-filter: blur(10px);
     border: 2px solid var(--border);
     border-radius: var(--radius-xl);
     position: relative;

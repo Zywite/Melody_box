@@ -1,6 +1,6 @@
 from datetime import datetime
 
-from sqlalchemy import Column, DateTime, Float, ForeignKey, Integer, String, Text
+from sqlalchemy import Boolean, Column, DateTime, Float, ForeignKey, Integer, String, Text, event
 from sqlalchemy.orm import relationship
 
 from app.core.database import Base
@@ -16,11 +16,18 @@ class Song(Base):
     duration = Column(Float)
     file_path = Column(String, unique=True, nullable=False)
     media_type = Column(String, default="audio")
+    has_fft = Column(Boolean, default=False, nullable=False)
     fft_data = Column(Text, nullable=True)  # JSON string with FFT analysis
     created_at = Column(DateTime, default=datetime.utcnow)
 
     playlists = relationship("PlaylistSong", back_populates="song")
     favorites = relationship("Favorite", back_populates="song")
+
+
+@event.listens_for(Song.fft_data, "set")
+def _sync_song_has_fft(target: Song, value: str | None, _oldvalue, _initiator) -> None:
+    """Keep the lightweight ``has_fft`` flag in sync whenever ``fft_data`` is written."""
+    target.has_fft = bool(value)
 
 
 class Playlist(Base):

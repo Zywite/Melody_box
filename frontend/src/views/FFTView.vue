@@ -183,8 +183,16 @@ async function waitForFFT(songId, maxAttempts = 60) {
       fetchTask: (id) => api.get(`/tasks/${id}`),
       interval: 2000,
       maxAttempts,
-      onDone: (taskResult) => {
-        result.value = taskResult
+      onDone: async (taskResult) => {
+        if (taskResult && taskResult.bins) {
+          result.value = taskResult
+        } else {
+          try {
+            result.value = await api.get(`/songs/${songId}/fft`)
+          } catch (err) {
+            toast.error('Error al cargar resultados FFT', err.message)
+          }
+        }
         selectedSongId.value = songId
         const song = songs.value.find(s => s.id === songId)
         if (song) {

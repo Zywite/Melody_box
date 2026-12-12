@@ -41,7 +41,6 @@ class CachedStaticFiles(StaticFiles):
         return response
 
 
-
 def _create_default_admin() -> None:
     """Create default admin user if none exists."""
     try:
